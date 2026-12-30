@@ -176,13 +176,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	report, err := sandbox.Run(parsed.Config)
-	if err != nil {
-		fmt.Fprintf(stderr, "winsafe: error: %v\n", err)
-		return 1
+	report, runErr := sandbox.Run(parsed.Config)
+	if runErr != nil {
+		fmt.Fprintf(stderr, "winsafe: error: %v\n", runErr)
 	}
 
-	if parsed.Config.DryRun {
+	if parsed.Config.DryRun && runErr == nil {
 		printDryRun(stdout, report)
 	}
 
@@ -190,6 +189,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		if err := emitAuditJSON(parsed.AuditJSON, report, stderr); err != nil {
 			fmt.Fprintf(stderr, "winsafe: warning: failed to write audit json: %v\n", err)
 		}
+	}
+
+	if runErr != nil {
+		return 1
 	}
 
 	return report.ExitCode

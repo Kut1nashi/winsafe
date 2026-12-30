@@ -3,10 +3,12 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 
@@ -68,19 +70,20 @@ type PolicySummary struct {
 
 // AuditReport is the structured result returned by Run and emitted by --audit-json.
 type AuditReport struct {
-	Version    string         `json:"version"`
-	DryRun     bool           `json:"dry_run"`
-	StartedAt  time.Time      `json:"started_at"`
-	DurationMs int64          `json:"duration_ms"`
-	ExitCode   int            `json:"exit_code"`
-	TimedOut   bool           `json:"timed_out"`
-	PID        uint32         `json:"pid,omitempty"`
-	Policy     PolicySummary  `json:"policy"`
-	Accounting job.Accounting `json:"accounting"`
+	Version       string         `json:"version"`
+	DryRun        bool           `json:"dry_run"`
+	StartedAt     time.Time      `json:"started_at"`
+	DurationMs    int64          `json:"duration_ms"`
+	ExitCode      int            `json:"exit_code"`
+	TimedOut      bool           `json:"timed_out"`
+	PID           uint32         `json:"pid,omitempty"`
+	RestoreErrors []string       `json:"restore_errors,omitempty"`
+	Policy        PolicySummary  `json:"policy"`
+	Accounting    job.Accounting `json:"accounting"`
 }
 
 // Version is injected at build time or kept as default.
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // Plan validates all parameters and resolves the full sandbox policy without touching ACLs or spawning processes.
 func Plan(cfg Config, tempDir string) (PolicySummary, []string, error) {
@@ -122,11 +125,18 @@ func Plan(cfg Config, tempDir string) (PolicySummary, []string, error) {
 		if err != nil {
 			return PolicySummary{}, nil, err
 		}
-		if !seen[valid] {
-			seen[valid] = true
+		key := acl.CanonicalLockKey(valid)
+		if !seen[key] {
+			seen[key] = true
 			rwDirs = append(rwDirs, valid)
 		}
 	}
+	if err := acl.CheckNoOverlap(rwDirs); err != nil {
+		return PolicySummary{}, nil, err
+	}
+	sort.Slice(rwDirs, func(i, j int) bool {
+		return acl.CanonicalLockKey(rwDirs[i]) < acl.CanonicalLockKey(rwDirs[j])
+	})
 
 	envRes, err := envclean.Build(os.Environ(), envclean.Options{
 		Preset:       cfg.Preset,
@@ -179,13 +189,16 @@ func Plan(cfg Config, tempDir string) (PolicySummary, []string, error) {
 }
 
 // Run executes the configured command inside a Low-IL Restricted Token + Job Object sandbox.
-func Run(cfg Config) (AuditReport, error) {
+func Run(cfg Config) (report AuditReport, retErr error) {
 	started := time.Now()
-	report := AuditReport{
+	report = AuditReport{
 		Version:   Version,
 		DryRun:    cfg.DryRun,
 		StartedAt: started.UTC(),
 	}
+	defer func() {
+		report.DurationMs = time.Since(started).Milliseconds()
+	}()
 
 	if cfg.DryRun {
 		policy, _, err := Plan(cfg, filepath.Join(os.TempDir(), "winsafe-tmp-<auto>"))
@@ -193,9 +206,14 @@ func Run(cfg Config) (AuditReport, error) {
 			return report, err
 		}
 		report.Policy = policy
-		report.DurationMs = time.Since(started).Milliseconds()
 		return report, nil
 	}
+
+	// Register OS interrupt handling BEFORE acquiring locks or modifying any ACL.
+	// Because defers execute LIFO, signal.Stop runs strictly AFTER ACL restoration and lock release.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	// Create dedicated sandbox temp dir
 	tempDir, err := os.MkdirTemp("", "winsafe-tmp-*")
@@ -212,18 +230,42 @@ func Run(cfg Config) (AuditReport, error) {
 	}
 	report.Policy = policy
 
+	// Sort all label targets canonically and acquire cross-process named mutexes before any ACL change.
+	labelTargets := make([]string, 0, len(policy.RWDirs)+1)
+	labelTargets = append(labelTargets, tempDir)
+	labelTargets = append(labelTargets, policy.RWDirs...)
+	sort.Slice(labelTargets, func(i, j int) bool {
+		return acl.CanonicalLockKey(labelTargets[i]) < acl.CanonicalLockKey(labelTargets[j])
+	})
+
+	locks, err := acl.AcquirePathLocks(labelTargets)
+	if err != nil {
+		return report, err
+	}
+	defer acl.ReleasePathLocks(locks)
+
 	// Apply Low-IL Mandatory Label to sandbox temp dir and all --rw directories, restoring on exit.
+	// Restore runs BEFORE ReleasePathLocks (LIFO defer order) and aggregates all errors without skipping remaining paths.
 	var savedLabels []*acl.SavedLabel
 	restoreAll := func() {
+		var restoreErrs []error
 		for i := len(savedLabels) - 1; i >= 0; i-- {
-			_ = savedLabels[i].Restore()
+			if rErr := savedLabels[i].Restore(); rErr != nil {
+				report.RestoreErrors = append(report.RestoreErrors, rErr.Error())
+				restoreErrs = append(restoreErrs, rErr)
+			}
+		}
+		if len(restoreErrs) > 0 {
+			combined := fmt.Errorf("ACL restore failed: %w", errors.Join(restoreErrs...))
+			if retErr != nil {
+				retErr = errors.Join(retErr, combined)
+			} else {
+				retErr = combined
+			}
 		}
 	}
 	defer restoreAll()
 
-	labelTargets := make([]string, 0, len(policy.RWDirs)+1)
-	labelTargets = append(labelTargets, tempDir)
-	labelTargets = append(labelTargets, policy.RWDirs...)
 	for _, dir := range labelTargets {
 		saved, err := acl.ApplyLowMandatoryLabel(dir)
 		if err != nil {
@@ -286,24 +328,38 @@ func Run(cfg Config) (AuditReport, error) {
 	}
 
 	if err := proc.Resume(); err != nil {
-		_ = jobObj.Terminate(1)
+		if tErr := jobObj.Terminate(1); tErr != nil {
+			return report, errors.Join(err, fmt.Errorf("terminate job after resume failure: %w", tErr))
+		}
 		return report, err
 	}
+	proc.CloseThread()
 
-	// Wait with optional timeout AND OS interrupt handling so Ctrl+C/SIGTERM
-	// cleanly terminates the Job Object and still executes defer ACL restore & temp cleanup.
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
+	// Transfer process handle ownership exclusively to the waiter goroutine so it is never
+	// closed prematurely while WaitForSingleObject is still active (WS-04).
 	type waitOutcome struct {
-		res uintptr
-		err error
+		res      uintptr
+		err      error
+		exitCode uint32
+		exitErr  error
 	}
 	waitCh := make(chan waitOutcome, 1)
+	procHandle := proc.Process
+	proc.Process = 0
 	go func() {
-		r, _, e := winapi.ProcWaitForSingleObject.Call(uintptr(proc.Process), uintptr(winapi.INFINITE))
-		waitCh <- waitOutcome{res: r, err: e}
+		defer winapi.CloseHandle(procHandle)
+		r, _, e := winapi.ProcWaitForSingleObject.Call(uintptr(procHandle), uintptr(winapi.INFINITE))
+		out := waitOutcome{res: r, err: e}
+		if r == winapi.WAIT_OBJECT_0 {
+			var code uint32
+			r1, _, e1 := winapi.ProcGetExitCodeProcess.Call(uintptr(procHandle), uintptr(unsafeUint32Ptr(&code)))
+			if r1 == 0 {
+				out.exitErr = fmt.Errorf("GetExitCodeProcess: %w", e1)
+			} else {
+				out.exitCode = code
+			}
+		}
+		waitCh <- out
 	}()
 
 	var timeoutCh <-chan time.Time
@@ -314,34 +370,41 @@ func Run(cfg Config) (AuditReport, error) {
 		timeoutCh = timer.C
 	}
 
+	var cleanupErr error
 	select {
 	case out := <-waitCh:
 		if out.res == winapi.WAIT_OBJECT_0 {
-			var code uint32
-			r1, _, e1 := winapi.ProcGetExitCodeProcess.Call(uintptr(proc.Process), uintptr(unsafeUint32Ptr(&code)))
-			if r1 == 0 {
-				return report, fmt.Errorf("GetExitCodeProcess: %w", e1)
+			if out.exitErr != nil {
+				return report, out.exitErr
 			}
-			report.ExitCode = int(code)
+			report.ExitCode = int(out.exitCode)
 		} else {
-			_ = jobObj.Terminate(1)
+			if tErr := jobObj.Terminate(1); tErr != nil {
+				return report, fmt.Errorf("WaitForSingleObject failed (res=%d): %w (terminate job failed: %v)", out.res, out.err, tErr)
+			}
 			return report, fmt.Errorf("WaitForSingleObject failed (res=%d): %w", out.res, out.err)
 		}
 	case <-timeoutCh:
 		report.TimedOut = true
 		report.ExitCode = TimeoutExitCode
-		_ = jobObj.Terminate(TimeoutExitCode)
-		// Wait briefly for kernel teardown so accounting and handle cleanup settle
+		if tErr := jobObj.Terminate(TimeoutExitCode); tErr != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("TerminateJobObject(timeout): %w", tErr))
+		}
+		// Wait briefly for kernel teardown so accounting settles; the waiter goroutine still owns procHandle.
 		select {
 		case <-waitCh:
 		case <-time.After(5 * time.Second):
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("incomplete cleanup: process handle wait did not finish within 5s after timeout"))
 		}
 	case <-sigCh:
 		report.ExitCode = InterruptExitCode
-		_ = jobObj.Terminate(InterruptExitCode)
+		if tErr := jobObj.Terminate(InterruptExitCode); tErr != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("TerminateJobObject(interrupt): %w", tErr))
+		}
 		select {
 		case <-waitCh:
 		case <-time.After(5 * time.Second):
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("incomplete cleanup: process handle wait did not finish within 5s after interrupt"))
 		}
 	}
 
@@ -350,6 +413,5 @@ func Run(cfg Config) (AuditReport, error) {
 		report.Accounting = acc
 	}
 
-	report.DurationMs = time.Since(started).Milliseconds()
-	return report, nil
+	return report, cleanupErr
 }

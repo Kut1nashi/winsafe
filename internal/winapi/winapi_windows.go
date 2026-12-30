@@ -25,6 +25,8 @@ var (
 	ProcQueryInfoJobObject    = ModKernel32.NewProc("QueryInformationJobObject")
 	ProcAssignProcessToJobObj = ModKernel32.NewProc("AssignProcessToJobObject")
 	ProcTerminateJobObject    = ModKernel32.NewProc("TerminateJobObject")
+	ProcCreateMutexW          = ModKernel32.NewProc("CreateMutexW")
+	ProcReleaseMutex          = ModKernel32.NewProc("ReleaseMutex")
 
 	// advapi32.dll procedures
 	ProcOpenProcessToken             = ModAdvapi32.NewProc("OpenProcessToken")
@@ -39,12 +41,16 @@ var (
 	ProcGetSecurityDescriptorSacl    = ModAdvapi32.NewProc("GetSecurityDescriptorSacl")
 	ProcGetNamedSecurityInfoW        = ModAdvapi32.NewProc("GetNamedSecurityInfoW")
 	ProcSetNamedSecurityInfoW        = ModAdvapi32.NewProc("SetNamedSecurityInfoW")
+	ProcGetAclInformation            = ModAdvapi32.NewProc("GetAclInformation")
+	ProcGetAce                       = ModAdvapi32.NewProc("GetAce")
 )
 
 const (
 	DUPLICATE_SAME_ACCESS = 0x00000002
 	WAIT_OBJECT_0         = 0x00000000
+	WAIT_ABANDONED        = 0x00000080
 	WAIT_TIMEOUT          = 0x00000102
+	WAIT_FAILED           = 0xFFFFFFFF
 	INFINITE              = 0xFFFFFFFF
 )
 

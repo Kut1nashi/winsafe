@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -225,5 +226,80 @@ func TestMaxProcsLimit(t *testing.T) {
 	t.Logf("max-procs=1 exit=%d total_procs=%d out=%q", rep.ExitCode, rep.Accounting.TotalProcesses, out)
 	if strings.Contains(out, "SHOULD_NOT_RUN") {
 		t.Fatalf("SECURITY FAILURE: child process spawned despite --max-procs 1!")
+	}
+}
+
+func TestOverlappingRWRejected(t *testing.T) {
+	parent := t.TempDir()
+	child := filepath.Join(parent, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Run(Config{
+		Command: "cmd.exe",
+		Args:    []string{"/c", "echo ok"},
+		RWDirs:  []string{parent, child},
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlapping --rw") {
+		t.Fatalf("expected overlapping --rw error, got: %v", err)
+	}
+}
+
+func TestConcurrentRWRunsPreserveLabel(t *testing.T) {
+	rwDir := t.TempDir()
+	scriptDir := t.TempDir()
+	before, err := acl.GetMandatoryLabelInfo(rwDir)
+	if err != nil {
+		t.Fatalf("GetMandatoryLabelInfo(before) failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			bat := filepath.Join(scriptDir, fmt.Sprintf("run%d.cmd", idx))
+			target := filepath.Join(rwDir, fmt.Sprintf("f%d.txt", idx))
+			if err := os.WriteFile(bat, []byte(fmt.Sprintf("@echo off\r\necho run-%d > \"%s\"\r\n", idx, target)), 0o644); err != nil {
+				errs <- err
+				return
+			}
+			rep, runErr := Run(Config{
+				Command: "cmd.exe",
+				Args:    []string{"/c", bat},
+				RWDirs:  []string{rwDir},
+			})
+			if runErr != nil {
+				errs <- fmt.Errorf("run %d failed: %w", idx, runErr)
+				return
+			}
+			if rep.ExitCode != 0 {
+				errs <- fmt.Errorf("run %d exited %d", idx, rep.ExitCode)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		target := filepath.Join(rwDir, fmt.Sprintf("f%d.txt", i))
+		if _, err := os.Stat(target); err != nil {
+			t.Fatalf("expected concurrent output file %s to exist: %v", target, err)
+		}
+	}
+
+	after, err := acl.GetMandatoryLabelInfo(rwDir)
+	if err != nil {
+		t.Fatalf("GetMandatoryLabelInfo(after) failed: %v", err)
+	}
+	if after != before {
+		t.Fatalf("WS-01 REGRESSION: label after concurrent runs (%+v) != before (%+v)", after, before)
+	}
+	if after.Present && after.SID == "S-1-16-4096" {
+		t.Fatalf("WS-01 REGRESSION: directory was left with Low-IL label S-1-16-4096")
 	}
 }

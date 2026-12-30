@@ -301,14 +301,22 @@ func (p *SpawnedProcess) Resume() error {
 	return nil
 }
 
+// CloseThread releases the primary thread handle.
+func (p *SpawnedProcess) CloseThread() {
+	if p == nil || p.Thread == 0 {
+		return
+	}
+	winapi.CloseHandle(p.Thread)
+	p.Thread = 0
+}
+
 // Close releases the process and thread handles.
 func (p *SpawnedProcess) Close() {
 	if p == nil {
 		return
 	}
-	winapi.CloseHandle(p.Thread)
+	p.CloseThread()
 	winapi.CloseHandle(p.Process)
-	p.Thread = 0
 	p.Process = 0
 }
 

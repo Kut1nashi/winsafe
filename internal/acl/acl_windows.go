@@ -14,11 +14,41 @@ import (
 )
 
 const (
-	seFileObject             = 1
-	labelSecurityInformation = 0x00000010
-	sddlRevision1            = 1
-	lowMandatoryLabelSDDL    = "S:(ML;OICI;NW;;;LW)"
+	seFileObject                   = 1
+	labelSecurityInformation       = 0x00000010
+	sddlRevision1                  = 1
+	lowMandatoryLabelSDDL          = "S:(ML;OICI;NW;;;LW)"
+	lowIntegritySID                = "S-1-16-4096"
+	aclSizeInformationClass        = 2
+	systemMandatoryLabelAceType    = 0x11
+	SystemMandatoryLabelNoWriteUp  = 0x00000001
+	SystemMandatoryLabelNoReadUp   = 0x00000002
+	SystemMandatoryLabelNoExecUp   = 0x00000004
+	ObjectInheritAce               = 0x01
+	ContainerInheritAce            = 0x02
 )
+
+// MandatoryLabelInfo describes the decoded SYSTEM_MANDATORY_LABEL_ACE of a directory SACL.
+type MandatoryLabelInfo struct {
+	Present  bool
+	AceType  uint8
+	AceFlags uint8
+	Mask     uint32
+	SID      string
+}
+
+type aclSizeInformation struct {
+	AceCount      uint32
+	AclBytesInUse uint32
+	AclBytesFree  uint32
+}
+
+type systemMandatoryLabelAceHeader struct {
+	AceType  uint8
+	AceFlags uint8
+	AceSize  uint16
+	Mask     uint32
+}
 
 // SavedLabel records a directory's original Mandatory Integrity Label SACL so it can be restored on exit.
 type SavedLabel struct {
@@ -186,21 +216,17 @@ func ApplyLowMandatoryLabel(dir string) (*SavedLabel, error) {
 	return saved, nil
 }
 
-// Restore restores the directory's original Mandatory Label SACL (or clears the explicit Low label)
-// and frees any saved Win32 security descriptor memory.
+// Restore restores the directory's original Mandatory Label SACL (or clears the explicit Low label).
+// On error, snapshot memory and active state are preserved so the caller can retry or inspect the failure.
+// Snapshot memory is freed only after a successful restore (or an explicit Close call).
 func (s *SavedLabel) Restore() error {
-	if s == nil {
+	if s == nil || !s.wasActive {
 		return nil
 	}
-	defer s.release()
-	if !s.wasActive {
-		return nil
-	}
-	s.wasActive = false
 
 	pathPtr, err := syscall.UTF16PtrFromString(s.Path)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode restore path %q: %w", s.Path, err)
 	}
 	var targetSacl uintptr
 	if s.HadLabel {
@@ -216,15 +242,27 @@ func (s *SavedLabel) Restore() error {
 	if r1 != 0 {
 		return fmt.Errorf("SetNamedSecurityInfoW(restore, %s): %w", s.Path, syscall.Errno(r1))
 	}
+	s.wasActive = false
+	s.release()
 	return nil
 }
 
-// HasExplicitLowLabel reports whether dir currently has an explicit Mandatory Label SACL set.
-// Primarily used by tests to verify label application and restoration.
-func HasExplicitLowLabel(dir string) (bool, error) {
+// Close explicitly frees any saved Win32 security descriptor memory.
+// Call this only after Restore has succeeded or when abandoning retries.
+func (s *SavedLabel) Close() {
+	if s == nil {
+		return
+	}
+	s.wasActive = false
+	s.release()
+}
+
+// GetMandatoryLabelInfo reads and decodes the explicit SYSTEM_MANDATORY_LABEL_ACE on dir.
+// If dir has no explicit Mandatory Label SACL, Present is false.
+func GetMandatoryLabelInfo(dir string) (MandatoryLabelInfo, error) {
 	pathPtr, err := syscall.UTF16PtrFromString(dir)
 	if err != nil {
-		return false, err
+		return MandatoryLabelInfo{}, err
 	}
 	var sacl uintptr
 	var sd uintptr
@@ -237,10 +275,69 @@ func HasExplicitLowLabel(dir string) (bool, error) {
 		uintptr(unsafe.Pointer(&sd)),
 	)
 	if r1 != 0 {
-		return false, fmt.Errorf("GetNamedSecurityInfoW(%s): %w", dir, syscall.Errno(r1))
+		return MandatoryLabelInfo{}, fmt.Errorf("GetNamedSecurityInfoW(%s): %w", dir, syscall.Errno(r1))
 	}
 	defer winapi.LocalFree(sd)
-	return sacl != 0, nil
+
+	if sacl == 0 {
+		return MandatoryLabelInfo{Present: false}, nil
+	}
+
+	var sizeInfo aclSizeInformation
+	r, _, e1 := winapi.ProcGetAclInformation.Call(
+		sacl,
+		uintptr(unsafe.Pointer(&sizeInfo)),
+		unsafe.Sizeof(sizeInfo),
+		uintptr(aclSizeInformationClass),
+	)
+	if r == 0 {
+		return MandatoryLabelInfo{}, fmt.Errorf("GetAclInformation(%s): %w", dir, e1)
+	}
+
+	for i := uint32(0); i < sizeInfo.AceCount; i++ {
+		var acePtr unsafe.Pointer
+		r, _, e1 = winapi.ProcGetAce.Call(
+			sacl,
+			uintptr(i),
+			uintptr(unsafe.Pointer(&acePtr)),
+		)
+		if r == 0 {
+			return MandatoryLabelInfo{}, fmt.Errorf("GetAce(%s, %d): %w", dir, i, e1)
+		}
+		hdr := (*systemMandatoryLabelAceHeader)(acePtr)
+		if hdr.AceType != systemMandatoryLabelAceType {
+			continue
+		}
+		sidPtr := unsafe.Add(acePtr, unsafe.Sizeof(*hdr))
+		var sidStrPtr *uint16
+		r, _, e1 = winapi.ProcConvertSidToStringSidW.Call(
+			uintptr(sidPtr),
+			uintptr(unsafe.Pointer(&sidStrPtr)),
+		)
+		if r == 0 {
+			return MandatoryLabelInfo{}, fmt.Errorf("ConvertSidToStringSidW(%s): %w", dir, e1)
+		}
+		sid := winapi.CopyUTF16String(sidStrPtr)
+		winapi.LocalFree(uintptr(unsafe.Pointer(sidStrPtr)))
+		return MandatoryLabelInfo{
+			Present:  true,
+			AceType:  hdr.AceType,
+			AceFlags: hdr.AceFlags,
+			Mask:     hdr.Mask,
+			SID:      sid,
+		}, nil
+	}
+
+	return MandatoryLabelInfo{Present: false}, nil
+}
+
+// HasExplicitLowLabel reports whether dir currently has an explicit Low-IL (S-1-16-4096) Mandatory Label ACE.
+func HasExplicitLowLabel(dir string) (bool, error) {
+	info, err := GetMandatoryLabelInfo(dir)
+	if err != nil {
+		return false, err
+	}
+	return info.Present && info.SID == lowIntegritySID, nil
 }
 
 func (s *SavedLabel) release() {

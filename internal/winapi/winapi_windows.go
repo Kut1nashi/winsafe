@@ -27,6 +27,10 @@ var (
 	ProcTerminateJobObject    = ModKernel32.NewProc("TerminateJobObject")
 	ProcCreateMutexW          = ModKernel32.NewProc("CreateMutexW")
 	ProcReleaseMutex          = ModKernel32.NewProc("ReleaseMutex")
+	ProcGetHandleInformation  = ModKernel32.NewProc("GetHandleInformation")
+	ProcInitializeProcThreadAttributeList = ModKernel32.NewProc("InitializeProcThreadAttributeList")
+	ProcUpdateProcThreadAttribute         = ModKernel32.NewProc("UpdateProcThreadAttribute")
+	ProcDeleteProcThreadAttributeList     = ModKernel32.NewProc("DeleteProcThreadAttributeList")
 
 	// advapi32.dll procedures
 	ProcOpenProcessToken             = ModAdvapi32.NewProc("OpenProcessToken")
@@ -46,8 +50,11 @@ var (
 )
 
 const (
-	DUPLICATE_SAME_ACCESS = 0x00000002
-	WAIT_OBJECT_0         = 0x00000000
+	DUPLICATE_SAME_ACCESS             = 0x00000002
+	HANDLE_FLAG_INHERIT               = 0x00000001
+	EXTENDED_STARTUPINFO_PRESENT      = 0x00080000
+	PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+	WAIT_OBJECT_0                     = 0x00000000
 	WAIT_ABANDONED        = 0x00000080
 	WAIT_TIMEOUT          = 0x00000102
 	WAIT_FAILED           = 0xFFFFFFFF

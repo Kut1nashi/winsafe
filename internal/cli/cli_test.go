@@ -42,8 +42,8 @@ func TestParseAndDryRun(t *testing.T) {
 	if !rep.DryRun || !rep.Policy.ClipboardBlocked {
 		t.Fatalf("unexpected audit report: %+v", rep)
 	}
-	if rep.Version != "0.1.1" {
-		t.Fatalf("expected version 0.1.1, got %q", rep.Version)
+	if rep.Version != "0.1.2" {
+		t.Fatalf("expected version 0.1.2, got %q", rep.Version)
 	}
 }
 
@@ -78,7 +78,7 @@ func TestAuditJSONEmittedOnRunError(t *testing.T) {
 	if err := json.Unmarshal(raw, &rep); err != nil {
 		t.Fatalf("invalid audit json: %v\nraw:\n%s", err, string(raw))
 	}
-	if rep.Version != "0.1.1" {
-		t.Fatalf("expected version 0.1.1, got %q", rep.Version)
+	if rep.Version != "0.1.2" {
+		t.Fatalf("expected version 0.1.2, got %q", rep.Version)
 	}
 }

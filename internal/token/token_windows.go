@@ -49,6 +49,12 @@ type tokenMandatoryLabel struct {
 	Label sidAndAttributes
 }
 
+// StartupInfoExW matches Win32 STARTUPINFOEXW (112 bytes on 64-bit Windows).
+type StartupInfoExW struct {
+	StartupInfo   syscall.StartupInfo
+	AttributeList unsafe.Pointer
+}
+
 // CreateLowIntegrityRestrictedToken derives a non-elevated restricted primary token
 // from the current process token, strips all privileges via DISABLE_MAX_PRIVILEGE,
 // and lowers its Mandatory Integrity Level to Low (S-1-16-4096).
@@ -247,17 +253,66 @@ func CreateSuspendedProcess(cfg SpawnConfig) (*SpawnedProcess, error) {
 		return nil, err
 	}
 
-	var si syscall.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
+	handleList := collectInheritableHandles(hIn, hOut, hErr)
+
+	var siEx StartupInfoExW
 	if hIn != 0 || hOut != 0 || hErr != 0 {
-		si.Flags = startfUseStdHandles
-		si.StdInput = hIn
-		si.StdOutput = hOut
-		si.StdErr = hErr
+		siEx.StartupInfo.Flags = startfUseStdHandles
+		siEx.StartupInfo.StdInput = hIn
+		siEx.StartupInfo.StdOutput = hOut
+		siEx.StartupInfo.StdErr = hErr
 	}
 
 	var pi syscall.ProcessInformation
 	flags := uintptr(createSuspended | createNewProcessGroup | createUnicodeEnvironment)
+	var inheritHandles uintptr
+	var attrBuf []byte
+
+	if len(handleList) > 0 {
+		inheritHandles = 1
+		flags |= winapi.EXTENDED_STARTUPINFO_PRESENT
+		siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(siEx))
+
+		var attrSize uintptr
+		winapi.ProcInitializeProcThreadAttributeList.Call(
+			0,
+			1,
+			0,
+			uintptr(unsafe.Pointer(&attrSize)),
+		)
+		if attrSize == 0 {
+			return nil, fmt.Errorf("InitializeProcThreadAttributeList size query returned 0")
+		}
+		attrBuf = make([]byte, attrSize)
+		attrList := uintptr(unsafe.Pointer(&attrBuf[0]))
+		r1, _, e1 := winapi.ProcInitializeProcThreadAttributeList.Call(
+			attrList,
+			1,
+			0,
+			uintptr(unsafe.Pointer(&attrSize)),
+		)
+		if r1 == 0 {
+			return nil, fmt.Errorf("InitializeProcThreadAttributeList: %w", e1)
+		}
+		defer winapi.ProcDeleteProcThreadAttributeList.Call(attrList)
+
+		r1, _, e1 = winapi.ProcUpdateProcThreadAttribute.Call(
+			attrList,
+			0,
+			winapi.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+			uintptr(unsafe.Pointer(&handleList[0])),
+			uintptr(len(handleList))*unsafe.Sizeof(handleList[0]),
+			0,
+			0,
+		)
+		if r1 == 0 {
+			return nil, fmt.Errorf("UpdateProcThreadAttribute(HANDLE_LIST): %w", e1)
+		}
+		siEx.AttributeList = unsafe.Pointer(&attrBuf[0])
+	} else {
+		inheritHandles = 0
+		siEx.StartupInfo.Cb = uint32(unsafe.Sizeof(siEx.StartupInfo))
+	}
 
 	var envArg uintptr
 	if len(envBlock) > 0 {
@@ -270,17 +325,19 @@ func CreateSuspendedProcess(cfg SpawnConfig) (*SpawnedProcess, error) {
 		uintptr(unsafe.Pointer(cmdLinePtr)),
 		0,
 		0,
-		1, // bInheritHandles = TRUE
+		inheritHandles,
 		flags,
 		envArg,
 		uintptr(unsafe.Pointer(cwdPtr)),
-		uintptr(unsafe.Pointer(&si)),
+		uintptr(unsafe.Pointer(&siEx)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
+	runtime.KeepAlive(attrBuf)
+	runtime.KeepAlive(handleList)
 	runtime.KeepAlive(envBlock)
 	runtime.KeepAlive(cmdLinePtr)
 	runtime.KeepAlive(cwdPtr)
-	runtime.KeepAlive(&si)
+	runtime.KeepAlive(&siEx)
 	if r1 == 0 {
 		return nil, fmt.Errorf("CreateProcessAsUserW: %w", e1)
 	}
@@ -354,4 +411,26 @@ func buildEnvBlock(env []string) []uint16 {
 		block = append(block, 0)
 	}
 	return block
+}
+
+// collectInheritableHandles returns deduplicated handles that are valid and have HANDLE_FLAG_INHERIT set.
+func collectInheritableHandles(handles ...syscall.Handle) []syscall.Handle {
+	seen := make(map[syscall.Handle]bool, len(handles))
+	out := make([]syscall.Handle, 0, len(handles))
+	for _, h := range handles {
+		if h == 0 || h == syscall.InvalidHandle || seen[h] {
+			continue
+		}
+		var flags uint32
+		r1, _, _ := winapi.ProcGetHandleInformation.Call(
+			uintptr(h),
+			uintptr(unsafe.Pointer(&flags)),
+		)
+		if r1 == 0 || flags&winapi.HANDLE_FLAG_INHERIT == 0 {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
 }

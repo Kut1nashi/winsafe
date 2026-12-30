@@ -83,7 +83,7 @@ type AuditReport struct {
 }
 
 // Version is injected at build time or kept as default.
-var Version = "0.1.1"
+var Version = "0.1.2"
 
 // Plan validates all parameters and resolves the full sandbox policy without touching ACLs or spawning processes.
 func Plan(cfg Config, tempDir string) (PolicySummary, []string, error) {
